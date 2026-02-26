@@ -20,6 +20,7 @@ class th_client(object):
         self.__blocksize = 4096
         self.__verbose = verbose
         self.__socket = None
+        self.__makefile = None
 
         # cmd type
         self.__cmd_type_handshake = 'handshake'
@@ -39,9 +40,12 @@ class th_client(object):
             { 'args_min':1, 'args_max':2, 'handler':self.__do_getfile }
 
     def __del__(self):
+        if self.__makefile:
+            self.__makefile.close()
         if self.__socket:
             self.__socket.close()
         self.__socket = None
+        self.__makefile = None
 
     def create_session(self, fhost):
         self.__fhost = fhost
@@ -54,11 +58,12 @@ class th_client(object):
         try:
             self.__socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self.__socket.connect((host, int(port)))
+            self.__makefile = self.__socket.makefile('rb')
         except socket.error as msg:
             raise RuntimeError(msg)
 
         # deal with handshake messsage
-        buf = self.__getline(self.__socket)
+        buf = self.__getline()
         (session, status, command, bufstr) = self.__parse_message(buf)
         if command != self.__cmd_type_handshake:
             raise RuntimeError("CmdTypeError:%s" % command)
@@ -68,13 +73,12 @@ class th_client(object):
         for cmd in cmdline:
             # send shell cmd
             self.__send_message(
-                self.__socket,
                 self.__session,
                 self.__cmd_type_shellcmd,
                 cmd + " 2>&1")
 
             # show the result
-            buf = self.__getline(self.__socket)
+            buf = self.__getline()
             (session, status, command, bufstr) = self.__parse_message(buf)
             if command != self.__cmd_type_shellcmd:
                 raise RuntimeError("CmdTypeError:%s" % command)
@@ -83,14 +87,17 @@ class th_client(object):
             status = int(status)
             logging.info("Running '%s' ... " % cmd)
             if len(bufstr):
-                print(bufstr)
+                # Try to decode, replace errors
+                try:
+                    print(bufstr.decode('utf-8'))
+                except UnicodeDecodeError:
+                    print(bufstr)
             if status:
                 sys.exit(status)
 
     def __do_quitexe(self, cmdline):
         # send quit cmd
         self.__send_message(
-            self.__socket,
             self.__session,
             self.__cmd_type_quitexe,
             "quit")
@@ -111,18 +118,17 @@ class th_client(object):
 
         # send putfile cmd
         self.__send_message(
-            self.__socket,
             self.__session,
             self.__cmd_type_putfile,
             "%s %s %s" % (srcfile, dstfile, length))
 
         # wait for reply
-        buf = self.__getline(self.__socket)
+        buf = self.__getline()
         (session, status, command, bufstr) = self.__parse_message(buf)
         if command != self.__cmd_type_putfile:
             raise RuntimeError("CmdTypeError:%s" % command)
         elif status != "0":
-            logging.error("[%s]: " % (status) + bufstr)
+            logging.error("[%s]: " % (status) + bufstr.decode('utf-8', 'replace'))
             raise RuntimeError("CmdTypeError:%s" % command)
         else:
             logging.info("Begin to send '%s' ... " % srcfile)
@@ -141,18 +147,17 @@ class th_client(object):
             assert len(buffer) == buflen
             # send data
             self.__send_message(
-                self.__socket,
                 self.__session,
                 self.__cmd_type_putfile,
                 buffer)
             needed -= buflen
             # recv ack
-            buf = self.__getline(self.__socket)
+            buf = self.__getline()
             (session, status, command, bufstr) = self.__parse_message(buf)
             if command != self.__cmd_type_putfile:
                 raise RuntimeError("CmdTypeError:%s" % command)
             elif status != "0":
-                logging.error("[%s]: " % (status) + bufstr)
+                logging.error("[%s]: " % (status) + bufstr.decode('utf-8', 'replace'))
                 raise RuntimeError("CmdTypeError:%s" % command)
             else:
                 logging.info("Sending '%s' ... (%.02f %%)" % (srcfile, float(length - needed) / length * 100))
@@ -170,28 +175,30 @@ class th_client(object):
 
         # send getfile cmd
         self.__send_message(
-            self.__socket,
             self.__session,
             self.__cmd_type_getfile,
-            "%s %s %lu" % (srcfile, dstfile, self.__blocksize))
+            "%s %s %d" % (srcfile, dstfile, self.__blocksize))
 
         # wait for reply
-        buf = self.__getline(self.__socket)
+        buf = self.__getline()
         (session, status, command, bufstr) = self.__parse_message(buf)
         if command != self.__cmd_type_getfile:
             raise RuntimeError("CmdTypeError:%s" % command)
         elif status != "0":
-            logging.error("[%s]: " % (status) + bufstr)
+            logging.error("[%s]: " % (status) + bufstr.decode('utf-8', 'replace'))
             raise RuntimeError("CmdTypeError:%s" % command)
         else:
             logging.info("Begin to receive '%s' ... " % srcfile)
             # send ack
             self.__send_message(
-                self.__socket,
                 self.__session,
                 self.__cmd_type_getfile,
                 "Continue")
-        length = int(bufstr.strip('\0'))
+
+        # bufstr is filesize
+        # strip null bytes if any
+        bufstr = bufstr.rstrip(b'\0')
+        length = int(bufstr)
 
         # create file
         file = open(dstfile, 'wb+')
@@ -202,12 +209,12 @@ class th_client(object):
         needed = length
         while needed > 0:
             # recv data
-            buf = self.__getline(self.__socket)
+            buf = self.__getline()
             (session, status, command, bufstr) = self.__parse_message(buf)
             if command != self.__cmd_type_getfile:
                 raise RuntimeError("CmdTypeError:%s" % command)
             elif status != "0":
-                logging.error("[%s]: " % (status) + bufstr)
+                logging.error("[%s]: " % (status) + bufstr.decode('utf-8', 'replace'))
                 raise RuntimeError("CmdTypeError:%s" % command)
             else:
                 needed -= len(bufstr)
@@ -216,7 +223,6 @@ class th_client(object):
             file.write(bufstr)
             # send ack
             self.__send_message(
-                self.__socket,
                 self.__session,
                 self.__cmd_type_getfile,
                 "Continue")
@@ -238,18 +244,22 @@ class th_client(object):
         except KeyError as msg:
             raise RuntimeError("KeyError:%s" % msg)
 
-    @staticmethod
-    def __send_message(socket, session, command, buf):
+    def __send_message(self, session, command, buf):
         # (session) {command} base64-buf
-        data = '(%s) {%s} %s\n' % (session, command, base64.b64encode(buf))
-        socket.send(data)
-        data = '(%s) {%s} %s' % (session, command, buf)
-        logging.debug('client: %s', data)
+        if isinstance(buf, str):
+            buf = buf.encode('utf-8')
 
-    @staticmethod
-    def __getline(socket):
-        file = socket.makefile('rb')
-        data = file.readline()
+        b64 = base64.b64encode(buf)
+        # Construct message in bytes
+        # session is int or str. command is str.
+        data = b'(%s) {%s} %s\n' % (str(session).encode('utf-8'), command.encode('utf-8'), b64)
+        self.__socket.send(data)
+
+        # Logging (debug)
+        # logging.debug('client: %s', data)
+
+    def __getline(self):
+        data = self.__makefile.readline()
         if data is None:
             logging.error('failure in recv, aborting')
             sys.exit(1)
@@ -258,14 +268,20 @@ class th_client(object):
             sys.exit(0)
         return data
 
-    @staticmethod
-    def __parse_message(buf):
+    def __parse_message(self, buf):
         # (session) <status> {command} base64-buf
-        pattern = re.compile(r"^\((\d+)\) \<(-?\d+)\> \{(\w+)\} (.*)\n$")
+        # Use bytes pattern
+        pattern = re.compile(rb"^\((\d+)\) \<(-?\d+)\> \{(\w+)\} (.*)\n$")
         match = pattern.match(buf)
         if match is None:
             raise RuntimeError("ValueError:%s" % buf)
         (session, status, command, bufstr) = match.groups()
+
+        # Decode session, status, command to str for convenience
+        session = session.decode('utf-8')
+        status = status.decode('utf-8')
+        command = command.decode('utf-8')
+
         bufstr = base64.b64decode(bufstr)
         return (session, status, command, bufstr)
 
