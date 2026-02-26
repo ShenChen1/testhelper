@@ -243,7 +243,10 @@ static int parse_config(int argc, char **argv)
             g_portno = atoi(optarg);
             break;
         case 'w':
-            chdir(optarg);
+            if (chdir(optarg) < 0) {
+                perror("chdir");
+                exit(errno);
+            }
             break;
         default: /* '?' */
             usage();
@@ -283,7 +286,7 @@ static int do_verbose()
 
 static int __cleanup(int code)
 {
-    if (code == 0 && g_logfile == 0) {
+    if (code == 0 && g_logfile[0] != '\0') {
         unlink(g_logfile);
     }
 
@@ -471,9 +474,9 @@ static int do_putfile(char *line)
     char srcfile[NAME_MAX];
     char dstfile[NAME_MAX];
 
-    ret = sscanf(line, "%s %s %zu", srcfile, dstfile, &length);
-    if (ret == EOF) {
-        ret = -errno;
+    ret = sscanf(line, "%254s %254s %zu", srcfile, dstfile, &length);
+    if (ret != 3) {
+        ret = -EINVAL;
         goto end;
     }
 
@@ -575,9 +578,9 @@ static int do_getfile(char *line)
     char srcfile[NAME_MAX];
     char dstfile[NAME_MAX];
 
-    ret = sscanf(line, "%s %s %zu", srcfile, dstfile, &blocksize);
+    ret = sscanf(line, "%254s %254s %zu", srcfile, dstfile, &blocksize);
     if (ret != 3) {
-        ret = -errno;
+        ret = -EINVAL;
         goto end;
     }
 
